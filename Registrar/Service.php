@@ -86,6 +86,7 @@ class Service implements InjectionAwareInterface
         $this->di['db']->exec($sql);
         $this->installV120Tables();
         $this->installV123Tables();
+        $this->installV129Tables();
 
         return true;
     }
@@ -117,6 +118,7 @@ class Service implements InjectionAwareInterface
     {
         $this->installV120Tables();
         $this->installV123Tables();
+        $this->installV129Tables();
 
         return true;
     }
@@ -258,6 +260,24 @@ class Service implements InjectionAwareInterface
             KEY `ix_domain_validation_key`
                 (`backend`, `verification_key`, `is_current`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8 AUTO_INCREMENT=1;
+        ';
+
+        $this->di['db']->exec($sql);
+    }
+
+    private function installV129Tables(): void
+    {
+        $sql = '
+        CREATE TABLE IF NOT EXISTS `namingo_reseller_rdds` (
+            `domain` VARCHAR(253) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+            `iana_id` INT UNSIGNED NOT NULL,
+            `reseller_id` BIGINT UNSIGNED DEFAULT NULL,
+            `mapping_id` BIGINT UNSIGNED DEFAULT NULL,
+            `registrar_expires_at` CHAR(20) DEFAULT NULL,
+            `public_rdds` JSON NOT NULL,
+            `synced_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (`domain`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
         ';
 
         $this->di['db']->exec($sql);
