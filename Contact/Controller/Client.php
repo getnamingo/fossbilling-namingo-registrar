@@ -41,37 +41,46 @@ class Client implements \FOSSBilling\InjectionAwareInterface
         $error = '';
         $success = '';
 
-        $domain = filter_input(INPUT_GET, 'domain', FILTER_SANITIZE_FULL_SPECIAL_CHARS);
+        $domain = trim((string) filter_input(INPUT_GET, 'domain'));
+        if (strlen($domain) > 1024) {
+            $domain = '';
+        }
+        if (str_ends_with($domain, '.')) {
+            $domain = substr($domain, 0, -1);
+        }
+        if (preg_match('/[^\x00-\x7f]/', $domain)) {
+            $domain = idn_to_ascii($domain, IDNA_NONTRANSITIONAL_TO_ASCII, INTL_IDNA_VARIANT_UTS46) ?: '';
+        }
+        $domain = strtolower($domain);
 
-        if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        if ($domain === '') {
+            $error = "Error: You must specify a domain.";
+        } elseif (!str_contains($domain, '.') || str_ends_with($domain, '.')
+            || !filter_var($domain, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME) || filter_var($domain, FILTER_VALIDATE_IP)) {
+            $domain = '';
+            $error = "Error: Invalid domain format.";
+        } else {
+            // Match the exact local registration first, including multi-label suffixes.
+            [$sld, $suffix] = explode('.', $domain, 2);
+            $contact = $this->di['db']->getRow(
+                'SELECT contact_email, contact_first_name, contact_last_name FROM service_domain WHERE sld = :sld AND tld = :tld',
+                ['sld' => $sld, 'tld' => '.' . $suffix]
+            );
+            if (!$contact) {
+                // Only route an initial visit. Never forward a submitted message to another site.
+                if ($_SERVER['REQUEST_METHOD'] === 'GET' && ($url = $this->resellerContactUrl($domain)) !== null) {
+                    return $app->redirectUrl($url);
+                }
+                $error = "Error: The specified domain does not exist.";
+            }
+        }
+
+        if (!$error && $_SERVER['REQUEST_METHOD'] === 'POST') {
             $name = filter_input(INPUT_POST, 'name', FILTER_SANITIZE_FULL_SPECIAL_CHARS);
             $email = filter_input(INPUT_POST, 'email', FILTER_VALIDATE_EMAIL);
             $message = filter_input(INPUT_POST, 'message', FILTER_SANITIZE_FULL_SPECIAL_CHARS);
 
             if ($name && $email && $message) {
-                $parts = explode('.', $domain);
-                $sld = '';
-                $tld = '';
-
-                if (count($parts) >= 3) {
-                    $tld = implode('.', array_slice($parts, -2));
-                    $sld = $parts[count($parts) - 3];
-                } elseif (count($parts) === 2) {
-                    $sld = $parts[0];
-                    $tld = $parts[1];
-                } else {
-                    $error = "Error: Invalid domain format.";
-                }
-
-                if ($sld && $tld) {
-                    $contact = $this->di['db']->getRow(
-                        'SELECT * FROM service_domain WHERE sld = :sld AND tld = :tld',
-                        ['sld' => $sld, 'tld' => '.' . $tld]
-                    );
-                } else {
-                    $error = "Error: Unable to extract SLD and TLD from the domain.";
-                }
-
                 $sender = [
                     'email' => $email,
                     'name' => $name,
@@ -103,37 +112,6 @@ class Client implements \FOSSBilling\InjectionAwareInterface
             } else {
                 $error = 'Please fill in all fields with valid information.';
             }
-        } else {
-            if ($domain) {
-                $parts = explode('.', $domain);
-                $sld = '';
-                $tld = '';
-
-                if (count($parts) >= 3) {
-                    $tld = implode('.', array_slice($parts, -2));
-                    $sld = $parts[count($parts) - 3];
-                } elseif (count($parts) === 2) {
-                    $sld = $parts[0];
-                    $tld = $parts[1];
-                } else {
-                    $error = "Error: Invalid domain format.";
-                }
-
-                if ($sld && $tld) {
-                    $domainExists = $this->di['db']->getAll(
-                        'SELECT * FROM service_domain WHERE sld = :sld AND tld = :tld',
-                        ['sld' => $sld, 'tld' => '.' . $tld]
-                    );
-
-                    if (!$domainExists) {
-                        $error = "Error: The specified domain does not exist.";
-                    }
-                } else {
-                    $error = "Error: Unable to extract SLD and TLD from the domain.";
-                }
-            } else {
-                $error = "Error: You must specify a domain.";
-            }
         }
 
         return $app->render('mod_contact_index', [
@@ -143,4 +121,45 @@ class Client implements \FOSSBilling\InjectionAwareInterface
         ]);
     }
 
+    private function resellerContactUrl(string $domain): ?string
+    {
+        $path = getenv('NAMINGO_REGISTRAR_CONFIG') ?: '/opt/registrar/automation/config.php';
+        if (!is_readable($path)) {
+            return null;
+        }
+
+        $config = [];
+        try {
+            require $path;
+        } catch (\Throwable) {
+            return null;
+        }
+        $reseller = $config['rdds']['reseller'] ?? [];
+        $iana = filter_var($config['escrow']['ianaID'] ?? null, FILTER_VALIDATE_INT);
+        $url = $reseller['contact_url'] ?? '';
+        if (($reseller['enabled'] ?? false) !== true || $iana < 1
+            || !in_array(strtolower($config['escrow']['backend'] ?? ''), ['foss', 'fossbilling'], true)
+            || !is_string($url) || !filter_var($url, FILTER_VALIDATE_URL)
+            || parse_url($url, PHP_URL_SCHEME) !== 'https' || strpbrk($url, '?#@') !== false) {
+            return null;
+        }
+
+        try {
+            $imported = $this->di['db']->getCell(
+                'SELECT 1 FROM namingo_reseller_rdds WHERE domain = :domain AND iana_id = :iana
+                 AND synced_at >= CURRENT_TIMESTAMP - INTERVAL 1 HOUR',
+                ['domain' => $domain, 'iana' => $iana]
+            );
+        } catch (\Exception $e) {
+            // RedBean and PDO expose a missing optional table differently.
+            $state = $e instanceof \RedBeanPHP\RedException\SQL ? $e->getSQLState() : $e->getCode();
+            if ($state !== '42S02') {
+                throw $e;
+            }
+
+            return null;
+        }
+
+        return $imported ? $url . '?domain=' . rawurlencode($domain) : null;
+    }
 }
