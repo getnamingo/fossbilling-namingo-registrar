@@ -44,6 +44,7 @@ class Service implements InjectionAwareInterface
             `id` bigint(20) NOT NULL AUTO_INCREMENT,
             `domain_id` bigint(20) NOT NULL,
             `registry_domain_id` varchar(100) DEFAULT NULL,
+            `registry_updated_at` datetime DEFAULT NULL,
             `reseller` varchar(255) DEFAULT NULL,
             `reseller_url` varchar(255) DEFAULT NULL,
             `registrant_contact_id` varchar(100) DEFAULT NULL,
@@ -84,6 +85,7 @@ class Service implements InjectionAwareInterface
         ';
 
         $this->di['db']->exec($sql);
+        $this->ensureRegistryUpdateColumn();
         $this->installV120Tables();
         $this->installV123Tables();
         $this->installV129Tables();
@@ -116,11 +118,41 @@ class Service implements InjectionAwareInterface
      */
     public function update(array $manifest): bool
     {
+        $this->ensureRegistryUpdateColumn();
         $this->installV120Tables();
         $this->installV123Tables();
         $this->installV129Tables();
 
         return true;
+    }
+
+    private function ensureRegistryUpdateColumn(): void
+    {
+        if (!$this->di['db']->getRow("SHOW COLUMNS FROM domain_meta WHERE Field = 'registry_updated_at'")) {
+            $this->di['db']->exec('ALTER TABLE domain_meta ADD COLUMN registry_updated_at DATETIME DEFAULT NULL');
+        }
+    }
+
+    // Keep EPP upDate separate from local service and metadata edit times.
+    public function recordRegistryUpdate(int $domainId, string $value): void
+    {
+        if ($domainId < 1 || !preg_match('/^[1-9]\d{3}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-](?:0\d|1[0-4]):[0-5]\d)$/D', $value)) {
+            return;
+        }
+        try {
+            $date = new \DateTimeImmutable($value);
+        } catch (\Exception $e) {
+            return;
+        }
+        if (!empty(\DateTimeImmutable::getLastErrors()['warning_count'])) {
+            return;
+        }
+
+        $this->di['db']->exec(
+            'INSERT INTO domain_meta (domain_id, registry_updated_at) VALUES (?, ?)
+             ON DUPLICATE KEY UPDATE registry_updated_at = VALUES(registry_updated_at)',
+            [$domainId, $date->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s')]
+        );
     }
 
     private function installV120Tables(): void
